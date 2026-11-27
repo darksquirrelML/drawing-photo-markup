@@ -302,6 +302,7 @@
     <div class="spacer"></div>
     <button id="drawingListCopyBtn">Copy</button>
     <button id="editProjectInfoBtn">Edit Info</button>
+    <button id="changeCodeBtn">Change Code</button>
     <button id="drawingListSwitchBtn" class="switch">Switch</button>
   </div>
   <div id="drawingListBody">
@@ -429,6 +430,7 @@ const drawingListScreen = document.getElementById('drawingListScreen');
 const drawingListCodeDisplay = document.getElementById('drawingListCodeDisplay');
 const drawingListCopyBtn = document.getElementById('drawingListCopyBtn');
 const editProjectInfoBtn = document.getElementById('editProjectInfoBtn');
+const changeCodeBtn = document.getElementById('changeCodeBtn');
 const drawingListSwitchBtn = document.getElementById('drawingListSwitchBtn');
 const drawingListEl = document.getElementById('drawingList');
 const addDrawingBtn = document.getElementById('addDrawingBtn');
@@ -648,13 +650,8 @@ async function deleteSingleDrawing(drawingId, drawingName) {
   );
   if (!sure) return;
 
-  const folderPath = `${projectCode}/${drawingId}`;
-  const { data: files, error: listErr } = await sb.storage.from(BUCKET).list(folderPath);
-  if (!listErr && files && files.length) {
-    const paths = files.map(f => `${folderPath}/${f.name}`);
-    await sb.storage.from(BUCKET).remove(paths);
-  }
-  await sb.storage.from(BUCKET).remove([`${projectCode}/${drawingId}.pdf`]);
+  const drawingRow = drawings.find(x => x.id === drawingId) || { id: drawingId };
+  await removeDrawingStorage(drawingRow, projectCode);
 
   const { error: mErr } = await sb.from('markup_markers').delete().eq('drawing_id', drawingId);
   if (mErr) { alert('Could not delete this drawing\'s markers: ' + mErr.message); return; }
@@ -709,6 +706,89 @@ editProjectInfoBtn.addEventListener('click', async () => {
   alert('Project info saved. This will now appear on future reports.');
 });
 
+// Files of a drawing live in a folder named after the project code at the
+// time they were uploaded. After a code change, older files stay in the OLD
+// code's folder, so clear both the current folder and the one the PDF's own
+// web address points to.
+function storageFoldersFor(drawing, currentCode) {
+  const folders = new Set([`${currentCode}/${drawing.id}`]);
+  const tail = (drawing.pdf_url || '').split(`/${BUCKET}/`)[1];
+  if (tail) folders.add(decodeURIComponent(tail).replace(/\.pdf$/, ''));
+  return [...folders];
+}
+async function removeDrawingStorage(drawing, currentCode) {
+  for (const folder of storageFoldersFor(drawing, currentCode)) {
+    const { data: files, error: listErr } = await sb.storage.from(BUCKET).list(folder);
+    if (!listErr && files && files.length) {
+      await sb.storage.from(BUCKET).remove(files.map(f => `${folder}/${f.name}`));
+    }
+    await sb.storage.from(BUCKET).remove([`${folder}.pdf`]);
+  }
+}
+
+// ---- change the project code (admin password required) ----
+changeCodeBtn.addEventListener('click', async () => {
+  const pwd = prompt('Enter the admin password to change this project\'s code:');
+  if (pwd === null) return;
+  if (pwd !== ADMIN_PASSWORD) { alert('Incorrect password.'); return; }
+  const input = prompt(`New code for this project (currently ${projectCode}).\nLetters, numbers and - only, up to 8 characters:`, projectCode);
+  if (input === null) return;
+  const newCode = input.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  if (!newCode || newCode.length > 8) { alert('Please use 1 to 8 letters, numbers or -.'); return; }
+  if (newCode === projectCode) return;
+  const sure = confirm(
+    `Change the code from ${projectCode} to ${newCode}?\n\nEveryone who uses the old code ${projectCode} must use ${newCode} from now on.`
+  );
+  if (!sure) return;
+
+  changeCodeBtn.disabled = true;
+  const ok = await changeProjectCode(projectCode, newCode);
+  changeCodeBtn.disabled = false;
+  if (ok) alert(`Done. The project code is now ${newCode}.`);
+});
+
+// Moves the project to a new code: the new project row is created first, the
+// drawings are pointed at it, then the old row is removed. If a step fails
+// the new row is taken back out, so nothing is left half-changed.
+async function changeProjectCode(oldCode, newCode) {
+  const { data: clash, error: clashErr } = await sb.from('markup_projects').select('code').eq('code', newCode).maybeSingle();
+  if (clashErr) { alert('Could not check the new code: ' + clashErr.message); return false; }
+  if (clash) { alert(`The code "${newCode}" is already in use. Please choose a different one.`); return false; }
+
+  const { data: oldRow, error: oldErr } = await sb.from('markup_projects').select('*').eq('code', oldCode).single();
+  if (oldErr || !oldRow) { alert('Could not read this project.'); return false; }
+
+  const { count: drawingCount, error: cntErr } = await sb.from('markup_drawings').select('id', { count: 'exact', head: true }).eq('code', oldCode);
+  if (cntErr) { alert('Could not read this project\'s drawings: ' + cntErr.message); return false; }
+
+  const { error: insErr } = await sb.from('markup_projects').insert({
+    code: newCode,
+    project_title: oldRow.project_title || null,
+    subject: oldRow.subject || null,
+    prepared_by: oldRow.prepared_by || null
+  });
+  if (insErr) { alert('Could not create the new code: ' + insErr.message); return false; }
+
+  const { data: moved, error: movErr } = await sb.from('markup_drawings').update({ code: newCode }).eq('code', oldCode).select('id');
+  if (movErr || (moved || []).length !== (drawingCount || 0)) {
+    // not everything moved - undo: put any moved drawings back and drop the new row
+    await sb.from('markup_drawings').update({ code: oldCode }).eq('code', newCode);
+    await sb.from('markup_projects').delete().eq('code', newCode);
+    alert('Could not change the code' + (movErr ? ': ' + movErr.message : ' (not allowed to update the drawings).') + ' Nothing was changed.');
+    return false;
+  }
+
+  const { error: delErr } = await sb.from('markup_projects').delete().eq('code', oldCode);
+  if (delErr) console.error('Old code row could not be removed', delErr);
+
+  projectCode = newCode;
+  localStorage.setItem('markup_last_code', newCode);
+  drawingListCodeDisplay.textContent = newCode;
+  codeDisplayEl.textContent = newCode;
+  await loadDrawings();
+  return true;
+}
+
 // ---- delete project (admin password required) ----
 deleteProjectBtn.addEventListener('click', async () => {
   const pwd = prompt('Enter the admin password to delete this project:');
@@ -734,17 +814,11 @@ deleteProjectBtn.addEventListener('click', async () => {
 // removes every storage file, marker, and drawing under a project code,
 // then the project record itself
 async function deleteProjectCompletely(code) {
-  const { data: allDrawings, error: dErr } = await sb.from('markup_drawings').select('id').eq('code', code);
+  const { data: allDrawings, error: dErr } = await sb.from('markup_drawings').select('id, pdf_url').eq('code', code);
   if (dErr) { alert('Could not load this project\'s drawings: ' + dErr.message); return false; }
 
   for (const d of allDrawings) {
-    const folderPath = `${code}/${d.id}`;
-    const { data: files, error: listErr } = await sb.storage.from(BUCKET).list(folderPath);
-    if (!listErr && files && files.length) {
-      const paths = files.map(f => `${folderPath}/${f.name}`);
-      await sb.storage.from(BUCKET).remove(paths);
-    }
-    await sb.storage.from(BUCKET).remove([`${code}/${d.id}.pdf`]);
+    await removeDrawingStorage(d, code);
   }
 
   const drawingIds = allDrawings.map(d => d.id);
