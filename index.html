@@ -1259,7 +1259,9 @@ function handleCapturedFile(file) {
         renderMarkers();
         renderList();
         if (!modalOverlay.classList.contains('hidden') && activeMarkerId === marker.id) openModal(marker.id);
-        alert('The after photo was not saved (check your connection) - please try again.');
+        const why = upErr ? 'Photo upload failed - ' + errText(upErr) : 'Database update failed - ' + errText(updErr);
+        console.error('After photo save failed:', why);
+        alert('The after photo was not saved.\n\nReason: ' + why + '\n\nPlease try again.');
       }
       return;
     }
@@ -1278,7 +1280,7 @@ function handleCapturedFile(file) {
     const path = `${projectCode}/${currentDrawingId}/m${marker.number}-${Date.now()}.jpg`;
     const { error: upErr } = await sb.storage.from(BUCKET).upload(path, blob, { contentType: 'image/jpeg' });
     if (upErr) {
-      failMarkerSave(marker, previousPhoto);
+      failMarkerSave(marker, previousPhoto, 'Photo upload failed - ' + errText(upErr));
       return;
     }
     const { data: urlData } = sb.storage.from(BUCKET).getPublicUrl(path);
@@ -1290,7 +1292,7 @@ function handleCapturedFile(file) {
         .select()
         .single();
       if (insErr) {
-        failMarkerSave(marker, previousPhoto);
+        failMarkerSave(marker, previousPhoto, 'Database save failed - ' + errText(insErr));
         return;
       }
       marker.id = insData.id;
@@ -1298,7 +1300,7 @@ function handleCapturedFile(file) {
     } else {
       const { error: updErr } = await sb.from('markup_markers').update({ photo_url: urlData.publicUrl }).eq('id', marker.id);
       if (updErr) {
-        failMarkerSave(marker, previousPhoto);
+        failMarkerSave(marker, previousPhoto, 'Database update failed - ' + errText(updErr));
         return;
       }
     }
@@ -1309,7 +1311,7 @@ function handleCapturedFile(file) {
 // server, so remove that dot entirely (a "ghost" photo that looks saved but
 // isn't is worse than no dot at all); an existing marker just keeps its old
 // photo instead of the new, unsaved one
-function failMarkerSave(marker, previousPhoto) {
+function failMarkerSave(marker, previousPhoto, reason) {
   if (marker.temp) {
     markers = markers.filter(x => x.id !== marker.id);
   } else {
@@ -1317,7 +1319,20 @@ function failMarkerSave(marker, previousPhoto) {
   }
   renderMarkers();
   renderList();
-  alert('That photo was not saved (check your connection) - please tap the spot again to retry.');
+  console.error('Marker save failed:', reason);
+  alert('That photo was not saved.\n\nReason: ' + (reason || 'unknown') + '\n\nPlease tap the spot again to retry. If it keeps failing, send this reason to your app helper.');
+}
+
+// turn a Supabase / network error into one readable line
+function errText(e) {
+  if (!e) return 'unknown error';
+  const parts = [];
+  if (e.message) parts.push(e.message);
+  if (e.statusCode) parts.push('code ' + e.statusCode);
+  if (e.code) parts.push('code ' + e.code);
+  if (e.details) parts.push(e.details);
+  if (e.hint) parts.push('hint: ' + e.hint);
+  return parts.length ? parts.join(' | ') : String(e);
 }
 
 function dataUrlToBlob(dataUrl) {
