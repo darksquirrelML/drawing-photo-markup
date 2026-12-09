@@ -241,6 +241,22 @@
   #sourceGalleryBtn { background: #eef2ff; color: #4338ca; }
   #sourceCancelBtn { background: #f3f4f6; color: #6b7280; }
 
+  #labelOverlay {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 60;
+    display: flex; align-items: flex-end; justify-content: center;
+  }
+  #labelCard {
+    background: #fff; width: 100%; max-width: 480px; border-radius: 16px 16px 0 0;
+    padding: 16px 14px 20px; display: flex; flex-direction: column; gap: 10px;
+  }
+  #labelTitle { text-align: center; font-weight: 700; font-size: 15px; color: #374151; }
+  #labelCard button {
+    border: none; border-radius: 10px; padding: 13px; font-size: 15px; font-weight: 600;
+    background: #eef2ff; color: #4338ca;
+  }
+  #labelCard button.label-last { background: #2563eb; color: #fff; }
+  #labelCard button.label-cancel { background: #f3f4f6; color: #6b7280; }
+
   .hidden { display: none !important; }
 </style>
 </head>
@@ -323,6 +339,14 @@
     <button id="sourceCameraBtn">&#128247; Take Photo (Camera)</button>
     <button id="sourceGalleryBtn">&#128193; Choose from Gallery</button>
     <button id="sourceCancelBtn">Cancel</button>
+  </div>
+</div>
+
+<div id="labelOverlay" class="hidden">
+  <div id="labelCard">
+    <div id="labelTitle">What should the report call each photo?</div>
+    <div id="labelButtons" style="display:flex;flex-direction:column;gap:10px;"></div>
+    <button class="label-cancel" id="labelCancelBtn">Cancel</button>
   </div>
 </div>
 
@@ -1651,6 +1675,48 @@ async function findDrawingRow(drawingId) {
   return drawingRow;
 }
 
+// asks what word the Word report should use in front of each number
+// (Marker 1, Tree 1, Point 1 ...). Resolves with the word, or null if cancelled.
+// The last choice is remembered on this device and shown in blue.
+const labelOverlay = document.getElementById('labelOverlay');
+const labelButtonsEl = document.getElementById('labelButtons');
+function askReportLabel() {
+  return new Promise((resolve) => {
+    let last = 'Marker';
+    try { last = localStorage.getItem('markup_report_label') || 'Marker'; } catch (e) {}
+    const choices = ['Marker', 'Tree', 'Point', 'Number'];
+    labelButtonsEl.innerHTML = '';
+    function done(word) {
+      labelOverlay.classList.add('hidden');
+      labelOverlay.onclick = null;
+      document.getElementById('labelCancelBtn').onclick = null;
+      if (word) { try { localStorage.setItem('markup_report_label', word); } catch (e) {} }
+      resolve(word);
+    }
+    const all = choices.includes(last) ? choices : [last, ...choices];
+    all.forEach((word) => {
+      const b = document.createElement('button');
+      b.textContent = `${word} 1, ${word} 2, ${word} 3 ...`;
+      if (word === last) b.className = 'label-last';
+      b.addEventListener('click', () => done(word));
+      labelButtonsEl.appendChild(b);
+    });
+    const other = document.createElement('button');
+    other.textContent = 'Other (type my own word)';
+    other.addEventListener('click', () => {
+      const typed = prompt('Type the word to use (for example: Tree, Valve, Crack):', '');
+      if (typed === null) return;
+      const word = typed.trim().slice(0, 20);
+      if (!word) return;
+      done(word);
+    });
+    labelButtonsEl.appendChild(other);
+    document.getElementById('labelCancelBtn').onclick = () => done(null);
+    labelOverlay.onclick = (e) => { if (e.target === labelOverlay) done(null); };
+    labelOverlay.classList.remove('hidden');
+  });
+}
+
 reportBtn.addEventListener('click', () => downloadStandardReport(currentDrawingId, currentDrawingName, reportBtn));
 photoPlanBtn.addEventListener('click', () => downloadPhotoPlanReport(currentDrawingId, currentDrawingName, photoPlanBtn));
 
@@ -1681,6 +1747,8 @@ async function shareOrDownloadFile(blob, filename, mimeType, shareTitle) {
 // ---- Report 1: drawing with plain numbered dots, then Before/After tables per marker ----
 async function downloadStandardReport(drawingId, drawingName, triggerBtn) {
   if (!drawingId) return;
+  const labelWord = await askReportLabel();
+  if (!labelWord) return; // cancelled
   const btn = triggerBtn || reportBtn;
   const originalLabel = btn.textContent;
   btn.disabled = true;
@@ -1748,11 +1816,11 @@ async function downloadStandardReport(drawingId, drawingName, triggerBtn) {
       const hasAfter = !!row.after_photo_url;
       const group = [{
         url: row.photo_url,
-        label: `Marker ${row.marker_number}` + (hasAfter ? ' - Before' : ''),
+        label: `${labelWord} ${row.marker_number}` + (hasAfter ? ' - Before' : ''),
         note: row.note
       }];
       if (hasAfter) {
-        group.push({ url: row.after_photo_url, label: `Marker ${row.marker_number} - After`, note: null });
+        group.push({ url: row.after_photo_url, label: `${labelWord} ${row.marker_number} - After`, note: null });
       }
       return group;
     });
