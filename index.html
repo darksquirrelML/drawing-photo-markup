@@ -257,6 +257,22 @@
   #labelCard button.label-last { background: #2563eb; color: #fff; }
   #labelCard button.label-cancel { background: #f3f4f6; color: #6b7280; }
 
+  .marker.waiting { border-color: #f97316; box-shadow: 0 0 0 3px rgba(249,115,22,0.6), 0 1px 3px rgba(0,0,0,0.5); }
+  .list-row.waiting { border-left: 4px solid #f97316; }
+  .wait-tag { font-size: 11px; font-weight: 700; color: #c2410c; background: #ffedd5; padding: 2px 8px; border-radius: 999px; }
+  #modalWaiting {
+    margin-top: 10px; font-size: 12px; font-weight: 700; color: #c2410c; background: #ffedd5;
+    padding: 6px 10px; border-radius: 8px; text-align: center;
+  }
+  #syncPill {
+    position: fixed; left: 50%; transform: translateX(-50%); bottom: 14px; z-index: 40;
+    border: none; border-radius: 999px; padding: 10px 18px; font-size: 13px; font-weight: 700;
+    color: #fff; box-shadow: 0 2px 10px rgba(0,0,0,0.35); max-width: 92vw;
+  }
+  #syncPill.wait { background: #f97316; }
+  #syncPill.busy { background: #2563eb; }
+  #syncPill.done { background: #16a34a; }
+
   .hidden { display: none !important; }
 </style>
 </head>
@@ -342,6 +358,8 @@
   </div>
 </div>
 
+<button id="syncPill" class="hidden"></button>
+
 <div id="labelOverlay" class="hidden">
   <div id="labelCard">
     <div id="labelTitle">What should the report call each photo?</div>
@@ -368,6 +386,7 @@
         <button id="retakeAfterGalleryBtn" class="linkBtn hidden">or choose from gallery</button>
       </div>
     </div>
+    <div id="modalWaiting" class="hidden">Waiting to upload - saved on this phone only for now</div>
     <textarea id="modalNote" placeholder="Add a note (optional) - e.g. Column C12, crack in slab"></textarea>
     <div class="modalActions">
       <button id="deleteBtn">Delete</button>
@@ -431,6 +450,392 @@ async function loadJsZipLib() {
   return jsZipLib;
 }
 
+// ====== phone-first photo queue ======
+// Every photo is saved inside the phone first (IndexedDB). A background "sync"
+// then uploads ONE item at a time and removes it from the phone only after it
+// is safely in the cloud. With a weak or missing signal the photo just waits
+// and the app keeps trying again - nothing is thrown away.
+let qDb = null;
+let qUseMem = false;              // fallback if this browser does not allow IndexedDB
+const qMem = new Map();
+let waitingIds = new Set();       // ids of markers that have a photo waiting to upload
+let queueCount = 0;
+let queueProblems = 0;
+let syncRunning = false;
+let pillTimer = null;
+const blobUrlCache = new Map();
+
+function blobUrl(key, blob) {
+  let u = blobUrlCache.get(key);
+  if (!u) { u = URL.createObjectURL(blob); blobUrlCache.set(key, u); }
+  return u;
+}
+
+function qOpen() {
+  return new Promise((resolve) => {
+    if (qDb) return resolve(qDb);
+    if (qUseMem || !window.indexedDB) { qUseMem = true; return resolve(null); }
+    let req;
+    try { req = indexedDB.open('markup-photo-queue', 1); } catch (e) { qUseMem = true; return resolve(null); }
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains('items')) req.result.createObjectStore('items', { keyPath: 'qid' });
+    };
+    req.onsuccess = () => { qDb = req.result; resolve(qDb); };
+    req.onerror = () => { qUseMem = true; resolve(null); };
+    req.onblocked = () => { qUseMem = true; resolve(null); };
+  });
+}
+
+function qRun(mode, makeReq) {
+  return qOpen().then((db) => new Promise((resolve, reject) => {
+    const tx = db.transaction('items', mode);
+    const req = makeReq(tx.objectStore('items'));
+    tx.oncomplete = () => resolve(req ? req.result : undefined);
+    tx.onerror = () => reject(tx.error || new Error('Phone storage error'));
+    tx.onabort = () => reject(tx.error || new Error('Phone storage error'));
+  }));
+}
+
+async function qPut(item) {
+  await qOpen();
+  if (qUseMem) { qMem.set(item.qid, item); return; }
+  await qRun('readwrite', (s) => s.put(item));
+}
+async function qGet(qid) {
+  await qOpen();
+  if (qUseMem) return qMem.get(qid) || null;
+  return (await qRun('readonly', (s) => s.get(qid))) || null;
+}
+async function qDel(qid) {
+  await qOpen();
+  if (qUseMem) { qMem.delete(qid); return; }
+  await qRun('readwrite', (s) => s.delete(qid));
+}
+async function qAll() {
+  await qOpen();
+  let all;
+  if (qUseMem) all = [...qMem.values()];
+  else all = (await qRun('readonly', (s) => s.getAll())) || [];
+  return all.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+}
+// change some fields of one waiting item in a single step (so two changes
+// made at the same moment can never overwrite each other)
+function qPatch(qid, patch) {
+  return qOpen().then((db) => {
+    if (!db) {
+      const cur = qMem.get(qid);
+      if (!cur) return null;
+      Object.assign(cur, patch);
+      return cur;
+    }
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('items', 'readwrite');
+      const s = tx.objectStore('items');
+      let out = null;
+      const g = s.get(qid);
+      g.onsuccess = () => {
+        const cur = g.result;
+        if (!cur) return;
+        Object.assign(cur, patch);
+        s.put(cur);
+        out = cur;
+      };
+      tx.oncomplete = () => resolve(out);
+      tx.onerror = () => reject(tx.error || new Error('Phone storage error'));
+      tx.onabort = () => reject(tx.error || new Error('Phone storage error'));
+    });
+  });
+}
+
+async function qDeleteForDrawings(drawingIds) {
+  try {
+    const all = await qAll();
+    for (const it of all) {
+      if (drawingIds.includes(it.drawingId)) await qDel(it.qid);
+    }
+  } catch (e) { console.error(e); }
+  await refreshQueueState();
+}
+
+function newPhotoPath(drawingId, number, slot) {
+  return `${projectCode}/${drawingId}/m${number}-${slot}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.jpg`;
+}
+
+function persistPendingMeta(m) {
+  qPatch(m.id, { number: m.number, xPct: m.xPct, yPct: m.yPct, note: m.note || '' })
+    .then(() => syncQueue())
+    .catch((e) => console.error(e));
+}
+
+// ---- status pill (bottom of the screen) ----
+const syncPill = document.getElementById('syncPill');
+
+function updateSyncPill(flashDone) {
+  clearTimeout(pillTimer);
+  syncPill.classList.remove('wait', 'busy', 'done');
+  if (queueCount > 0) {
+    syncPill.classList.remove('hidden');
+    if (syncRunning) {
+      syncPill.classList.add('busy');
+      syncPill.textContent = 'Uploading... ' + queueCount + ' left';
+    } else {
+      syncPill.classList.add('wait');
+      syncPill.textContent = queueProblems > 0
+        ? queueCount + ' waiting - problem, tap for details'
+        : queueCount + (queueCount === 1 ? ' photo' : ' photos') + ' waiting - tap to upload';
+    }
+  } else if (flashDone) {
+    syncPill.classList.remove('hidden');
+    syncPill.classList.add('done');
+    syncPill.textContent = '\u2713 All saved';
+    pillTimer = setTimeout(() => syncPill.classList.add('hidden'), 3000);
+  } else {
+    syncPill.classList.add('hidden');
+  }
+}
+
+function isNetworkText(t) {
+  return /failed to fetch|networkerror|network request|load failed|timed out|timeout|offline|internet|fetch/i.test(String(t || ''));
+}
+
+async function refreshQueueState(flashIfEmpty) {
+  let items = [];
+  try { items = await qAll(); } catch (e) { console.error(e); }
+  waitingIds = new Set(items.map((it) => (it.kind === 'new' ? it.qid : it.markerId)));
+  queueCount = items.length;
+  queueProblems = items.filter((it) => it.lastError && !isNetworkText(it.lastError)).length;
+  updateSyncPill(!!flashIfEmpty && queueCount === 0);
+}
+
+function redrawIfViewing() {
+  if (currentDrawingId && !viewerScreen.classList.contains('hidden')) {
+    renderMarkers();
+    renderList();
+  }
+}
+
+// ---- uploading one item ----
+function withTimeout(promise, ms) {
+  let timer;
+  const t = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Timed out - signal too weak')), ms); });
+  return Promise.race([promise, t]).finally(() => clearTimeout(timer));
+}
+
+async function dbCall(builder) {
+  try { return await withTimeout(builder, 25000); }
+  catch (e) { return { data: null, error: { message: (e && e.message) || String(e) } }; }
+}
+
+async function uploadToBucket(path, blob) {
+  let res;
+  try {
+    res = await withTimeout(sb.storage.from(BUCKET).upload(path, blob, { contentType: 'image/jpeg' }), 60000);
+  } catch (e) {
+    throw new Error('Photo upload failed - ' + ((e && e.message) || String(e)));
+  }
+  const err = res && res.error;
+  // "already exists" means an earlier try did get through - that is fine
+  if (err && !(String(err.statusCode) === '409' || /already exists|duplicate/i.test(err.message || ''))) {
+    throw new Error('Photo upload failed - ' + errText(err));
+  }
+  return sb.storage.from(BUCKET).getPublicUrl(path).data.publicUrl;
+}
+
+function metaKey(it) {
+  return [it.number, it.xPct, it.yPct, it.note || ''].join('|');
+}
+
+function convertMarkerInMemory(qid, realId) {
+  const m = markers.find((x) => x.id === qid);
+  if (m) { m.id = realId; m.temp = false; }
+  if (activeMarkerId === qid) activeMarkerId = realId;
+}
+
+async function syncNew(qid) {
+  let it = await qGet(qid);
+  if (!it) return { s: 'gone' };
+
+  // 1) the before photo -> cloud storage
+  if (it.photoUrlPath !== it.path) {
+    const usedPath = it.path;
+    const url = await uploadToBucket(usedPath, it.blob);
+    it = await qPatch(qid, { photoUrl: url, photoUrlPath: usedPath });
+    if (!it) return { s: 'gone' };
+    if (it.photoUrlPath !== it.path) return { s: 'again' };
+  }
+
+  // 2) the marker row in the database
+  if (!it.insertedId) {
+    const insertedMeta = metaKey(it);
+    let newId = null;
+    let foundOld = false;
+    // a previous try may have saved the row but lost the reply - look first
+    const found = await dbCall(sb.from('markup_markers').select('id').eq('drawing_id', it.drawingId).eq('photo_url', it.photoUrl).limit(1));
+    if (found.error) throw new Error('Database check failed - ' + errText(found.error));
+    if (found.data && found.data.length) { newId = found.data[0].id; foundOld = true; }
+    if (!newId) {
+      const ins = await dbCall(sb.from('markup_markers').insert({
+        drawing_id: it.drawingId, marker_number: it.number, x_pct: it.xPct, y_pct: it.yPct,
+        photo_url: it.photoUrl, note: it.note || ''
+      }).select('id').single());
+      if (ins.error) {
+        if (ins.error.code === '23503') return { s: 'drop' }; // the drawing no longer exists
+        throw new Error('Database save failed - ' + errText(ins.error));
+      }
+      newId = ins.data.id;
+    }
+    it = await qPatch(qid, { insertedId: newId, rowBeforePath: it.photoUrlPath, rowMeta: foundOld ? null : insertedMeta });
+    if (!it) {
+      // the person deleted this photo while it was uploading
+      await dbCall(sb.from('markup_markers').delete().eq('id', newId));
+      return { s: 'gone' };
+    }
+  }
+
+  // 3) before photo was retaken after the row was made
+  if (it.rowBeforePath !== it.path) {
+    if (it.photoUrlPath !== it.path) return { s: 'again' };
+    const used = it.path;
+    const r = await dbCall(sb.from('markup_markers').update({ photo_url: it.photoUrl }).eq('id', it.insertedId).select('id'));
+    if (r.error) throw new Error('Database update failed - ' + errText(r.error));
+    if (!r.data || !r.data.length) return { s: 'drop' };
+    it = await qPatch(qid, { rowBeforePath: used });
+    if (!it) return { s: 'gone' };
+  }
+
+  // 4) the after photo (if one was added while waiting)
+  if (it.afterBlob) {
+    if (it.afterUrlPath !== it.afterPath) {
+      const usedPath = it.afterPath;
+      const url = await uploadToBucket(usedPath, it.afterBlob);
+      it = await qPatch(qid, { afterUrl: url, afterUrlPath: usedPath });
+      if (!it) return { s: 'gone' };
+      if (it.afterUrlPath !== it.afterPath) return { s: 'again' };
+    }
+    if (it.rowAfterPath !== it.afterPath) {
+      const used = it.afterPath;
+      const r = await dbCall(sb.from('markup_markers').update({ after_photo_url: it.afterUrl }).eq('id', it.insertedId).select('id'));
+      if (r.error) throw new Error('Database update failed - ' + errText(r.error));
+      if (!r.data || !r.data.length) return { s: 'drop' };
+      it = await qPatch(qid, { rowAfterPath: used });
+      if (!it) return { s: 'gone' };
+    }
+  }
+
+  // 5) number / position / note changed while it was waiting
+  const nowMeta = metaKey(it);
+  if (it.rowMeta !== nowMeta) {
+    const r = await dbCall(sb.from('markup_markers').update({
+      marker_number: it.number, x_pct: it.xPct, y_pct: it.yPct, note: it.note || ''
+    }).eq('id', it.insertedId).select('id'));
+    if (r.error) throw new Error('Database update failed - ' + errText(r.error));
+    if (!r.data || !r.data.length) return { s: 'drop' };
+    it = await qPatch(qid, { rowMeta: nowMeta });
+    if (!it) return { s: 'gone' };
+  }
+
+  // 6) everything is in the cloud - remove it from the phone
+  const fresh = await qGet(qid);
+  if (!fresh) return { s: 'gone' };
+  const finished = fresh.rowBeforePath === fresh.path
+    && (!fresh.afterBlob || fresh.rowAfterPath === fresh.afterPath)
+    && fresh.rowMeta === metaKey(fresh);
+  if (!finished) return { s: 'again' };
+  convertMarkerInMemory(qid, fresh.insertedId);
+  await qDel(qid);
+  return { s: 'done' };
+}
+
+async function syncUpdate(qid) {
+  let it = await qGet(qid);
+  if (!it) return { s: 'gone' };
+  if (it.urlPath !== it.path) {
+    const usedPath = it.path;
+    const url = await uploadToBucket(usedPath, it.blob);
+    it = await qPatch(qid, { url, urlPath: usedPath });
+    if (!it) return { s: 'gone' };
+    if (it.urlPath !== it.path) return { s: 'again' };
+  }
+  const col = it.slot === 'after' ? 'after_photo_url' : 'photo_url';
+  const used = it.path;
+  const r = await dbCall(sb.from('markup_markers').update({ [col]: it.url }).eq('id', it.markerId).select('id'));
+  if (r.error) throw new Error('Database update failed - ' + errText(r.error));
+  if (!r.data || !r.data.length) return { s: 'drop' }; // the photo spot was deleted by someone
+  const fresh = await qGet(qid);
+  if (!fresh) return { s: 'gone' };
+  if (fresh.path !== used) return { s: 'again' };
+  await qDel(qid);
+  return { s: 'done' };
+}
+
+async function syncQueue() {
+  if (syncRunning || localMode || !sb) return;
+  syncRunning = true;
+  const hadWork = queueCount > 0;
+  updateSyncPill();
+  let again = false;
+  let dropped = 0;
+  try {
+    const items = await qAll();
+    for (const it of items) {
+      let result;
+      try {
+        result = it.kind === 'new' ? await syncNew(it.qid) : await syncUpdate(it.qid);
+      } catch (e) {
+        const msg = (e && e.message) || String(e);
+        console.error('Upload problem:', msg);
+        await qPatch(it.qid, { lastError: msg, attempts: (it.attempts || 0) + 1 }).catch(() => {});
+        await refreshQueueState();
+        if (isNetworkText(msg)) break; // no signal - stop, try again later
+        continue;
+      }
+      if (result.s === 'again') again = true;
+      if (result.s === 'drop') {
+        dropped++;
+        if (it.kind === 'new') markers = markers.filter((x) => x.id !== it.qid);
+        await qDel(it.qid);
+      }
+      await refreshQueueState();
+      redrawIfViewing();
+    }
+  } finally {
+    syncRunning = false;
+  }
+  await refreshQueueState(hadWork);
+  redrawIfViewing();
+  if (dropped) alert(dropped + ' waiting photo(s) could not be saved because their drawing or photo spot no longer exists, so they were removed.');
+  if (again) setTimeout(syncQueue, 1500);
+}
+
+// ask before making a report if photos from this drawing are still waiting
+async function confirmNoWaiting(drawingId) {
+  if (localMode) return true;
+  let n = 0;
+  try { n = (await qAll()).filter((i) => i.drawingId === drawingId).length; } catch (e) { return true; }
+  if (!n) return true;
+  return confirm(
+    n + (n === 1 ? ' photo is' : ' photos are') + ' still waiting to upload from this phone, so ' +
+    (n === 1 ? 'it' : 'they') + ' will NOT be in this report yet.\n\nPress OK to make the report anyway, or Cancel and upload first (tap the orange button at the bottom).'
+  );
+}
+
+syncPill.addEventListener('click', async () => {
+  if (syncRunning) return;
+  await syncQueue();
+  if (queueCount > 0) {
+    let msg = '';
+    try {
+      const bad = (await qAll()).find((i) => i.lastError);
+      if (bad) msg = bad.lastError;
+    } catch (e) {}
+    alert('Still waiting to upload.' + (msg ? '\n\nReason: ' + msg : '') + '\n\nYour photos are safe on this phone. The app will keep trying when there is signal.');
+  }
+});
+
+window.addEventListener('online', () => syncQueue());
+document.addEventListener('visibilitychange', () => { if (!document.hidden && queueCount > 0) syncQueue(); });
+setInterval(() => { if (queueCount > 0 && !syncRunning) syncQueue(); }, 20000);
+
 // ---- elements ----
 const configBanner = document.getElementById('configBanner');
 const viewerScreen = document.getElementById('viewerScreen');
@@ -461,6 +866,7 @@ const addDrawingBtn = document.getElementById('addDrawingBtn');
 const addDrawingFileInput = document.getElementById('addDrawingFileInput');
 const deleteProjectBtn = document.getElementById('deleteProjectBtn');
 
+const modalWaitingEl = document.getElementById('modalWaiting');
 const viewerWrap = document.getElementById('viewerWrap');
 const listPanel = document.getElementById('listPanel');
 const canvasWrap = document.getElementById('canvasWrap');
@@ -518,6 +924,7 @@ if (!isConfigured()) {
   startScreen.innerHTML = '<h2>Drawing Photo Markup</h2><p style="text-align:center;color:#b91c1c;">A password is required to use this app. Reload the page and enter the correct password to continue.</p>';
 } else {
   sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  refreshQueueState().then(() => { if (queueCount > 0) syncQueue(); });
   const last = localStorage.getItem('markup_last_code');
   if (last) joinProject(last);
 }
@@ -674,6 +1081,7 @@ async function deleteSingleDrawing(drawingId, drawingName) {
   );
   if (!sure) return;
 
+  await qDeleteForDrawings([drawingId]);
   const drawingRow = drawings.find(x => x.id === drawingId) || { id: drawingId };
   await removeDrawingStorage(drawingRow, projectCode);
 
@@ -846,6 +1254,7 @@ async function deleteProjectCompletely(code) {
   }
 
   const drawingIds = allDrawings.map(d => d.id);
+  await qDeleteForDrawings(drawingIds);
   if (drawingIds.length) {
     const { error: mErr } = await sb.from('markup_markers').delete().in('drawing_id', drawingIds);
     if (mErr) { alert('Could not delete markers: ' + mErr.message); return false; }
@@ -980,7 +1389,7 @@ canvasWrap.addEventListener('click', (e) => {
   const xPct = (e.clientX - rect.left) / rect.width;
   const yPct = (e.clientY - rect.top) / rect.height;
   const number = nextMarkerNumber();
-  const tempId = 'temp-' + Date.now();
+  const tempId = 'n-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
   markers.push({ id: tempId, temp: true, number, xPct, yPct, photo: null, afterPhoto: null, note: '' });
   activeMarkerId = tempId;
   captureMode = 'new';
@@ -1021,7 +1430,8 @@ async function renumberMarker(markerId, currentNumber) {
   marker.number = newNumber;
   renderMarkers();
   renderList();
-  if (localMode || marker.temp) return;
+  if (localMode) return;
+  if (marker.temp) { persistPendingMeta(marker); return; }
   const { error } = await sb.from('markup_markers').update({ marker_number: newNumber }).eq('id', markerId);
   if (error) {
     marker.number = previousNumber;
@@ -1072,8 +1482,44 @@ async function loadMarkers() {
     xPct: Number(row.x_pct), yPct: Number(row.y_pct),
     photo: row.photo_url, afterPhoto: row.after_photo_url || null, note: row.note || ''
   }));
-  const localTemp = markers.filter(m => m.temp);
-  markers = [...serverMarkers, ...localTemp];
+  const serverIds = new Set(serverMarkers.map(m => m.id));
+
+  // photos still waiting on this phone for this drawing
+  let items = [];
+  try { items = (await qAll()).filter(it => it.drawingId === currentDrawingId); } catch (e) { console.error(e); }
+  const byQid = new Map(items.map(it => [it.qid, it]));
+
+  // a retaken / after photo that is still waiting replaces the cloud photo on screen
+  items.filter(it => it.kind === 'update').forEach((it) => {
+    const sm = serverMarkers.find(m => m.id === it.markerId);
+    if (!sm) return;
+    const url = blobUrl(it.path, it.blob);
+    if (it.slot === 'after') sm.afterPhoto = url; else sm.photo = url;
+  });
+
+  // brand-new spots that are not in the cloud yet
+  const pendingNew = [];
+  const keptIds = new Set();
+  markers.filter(m => m.temp).forEach((m) => {
+    const it = byQid.get(m.id);
+    if (it) {
+      if (it.insertedId && serverIds.has(it.insertedId)) return; // now in the cloud
+      pendingNew.push(m); keptIds.add(m.id);
+    } else if (!m.photo) {
+      pendingNew.push(m); keptIds.add(m.id); // a dot still waiting for its photo
+    }
+  });
+  items.filter(it => it.kind === 'new' && !keptIds.has(it.qid) && !(it.insertedId && serverIds.has(it.insertedId))).forEach((it) => {
+    pendingNew.push({
+      id: it.qid, temp: true, number: it.number, xPct: it.xPct, yPct: it.yPct,
+      photo: blobUrl(it.path, it.blob),
+      afterPhoto: it.afterBlob ? blobUrl(it.afterPath, it.afterBlob) : null,
+      note: it.note || ''
+    });
+  });
+
+  markers = [...serverMarkers, ...pendingNew].sort((a, b) => a.number - b.number);
+  await refreshQueueState();
   renderMarkers();
   renderList();
 }
@@ -1096,7 +1542,7 @@ function renderMarkers() {
   markerLayer.innerHTML = '';
   markers.forEach((m) => {
     const div = document.createElement('div');
-    div.className = 'marker' + (m.photo ? ' has-photo' : ' pending') + (m.afterPhoto ? ' resolved' : '');
+    div.className = 'marker' + (m.photo ? ' has-photo' : ' pending') + (m.afterPhoto ? ' resolved' : '') + (waitingIds.has(m.id) ? ' waiting' : '');
     div.style.left = (m.xPct * 100) + '%';
     div.style.top = (m.yPct * 100) + '%';
     if (m.photo) {
@@ -1151,7 +1597,9 @@ function attachMarkerInteraction(div, m) {
     startX = undefined;
     dragging = false;
     if (wasDragging) {
-      if (!localMode && !m.temp) {
+      if (!localMode && m.temp) {
+        persistPendingMeta(m);
+      } else if (!localMode && !m.temp) {
         const { error } = await sb.from('markup_markers').update({ x_pct: m.xPct, y_pct: m.yPct }).eq('id', m.id);
         if (error) {
           alert('Could not save new position: ' + error.message);
@@ -1180,7 +1628,8 @@ function renderList() {
   }
   markers.forEach((m) => {
     const row = document.createElement('div');
-    row.className = 'list-row';
+    const isWaiting = waitingIds.has(m.id);
+    row.className = 'list-row' + (isWaiting ? ' waiting' : '');
     const noteText = m.note && m.note.trim() ? m.note : (m.photo ? 'No note' : 'Waiting for photo…');
     const beforeInner = m.photo
       ? `<img src="${m.photo}"><div class="list-photo-badge">Before</div>`
@@ -1191,6 +1640,7 @@ function renderList() {
     row.innerHTML = `
       <div class="list-row-top">
         <div class="list-num">${m.number}</div>
+        ${isWaiting ? '<span class="wait-tag">Waiting to upload</span>' : ''}
         <div class="spacer"></div>
         <button class="list-del" data-id="${m.id}">×</button>
       </div>
@@ -1252,99 +1702,91 @@ function handleCapturedFile(file) {
   const mode = captureMode;
 
   resizeImageFile(file, 1600, async (dataUrl) => {
-    if (mode === 'add-after') {
-      const previousAfter = marker.afterPhoto;
-      marker.afterPhoto = dataUrl;
+    function showAfterInModal() {
       if (!modalOverlay.classList.contains('hidden') && activeMarkerId === marker.id) {
-        modalImgAfter.src = dataUrl;
+        modalImgAfter.src = marker.afterPhoto || '';
         modalImgAfter.classList.remove('hidden');
         addAfterBtn.classList.add('hidden');
         addAfterGalleryBtn.classList.add('hidden');
         retakeAfterBtn.classList.remove('hidden');
         retakeAfterGalleryBtn.classList.remove('hidden');
       }
+    }
+
+    // "Try without saving": photo stays in memory only
+    if (localMode) {
+      if (mode === 'add-after') {
+        marker.afterPhoto = dataUrl;
+        showAfterInModal();
+      } else {
+        marker.photo = dataUrl;
+        marker.temp = false;
+        if (!modalOverlay.classList.contains('hidden') && activeMarkerId === marker.id) modalImgBefore.src = dataUrl;
+      }
       renderMarkers();
       renderList();
-      if (localMode) return;
-
-      const blob = dataUrlToBlob(dataUrl);
-      const path = `${projectCode}/${currentDrawingId}/m${marker.number}-after-${Date.now()}.jpg`;
-      const { error: upErr } = await sb.storage.from(BUCKET).upload(path, blob, { contentType: 'image/jpeg' });
-      let updErr = null;
-      if (!upErr) {
-        const { data: urlData } = sb.storage.from(BUCKET).getPublicUrl(path);
-        const res = await sb.from('markup_markers').update({ after_photo_url: urlData.publicUrl }).eq('id', marker.id);
-        updErr = res.error;
-      }
-      if (upErr || updErr) {
-        // save failed - put the after photo back to how it was, rather than
-        // leaving an unsaved photo on screen that looks saved but isn't
-        marker.afterPhoto = previousAfter;
-        renderMarkers();
-        renderList();
-        if (!modalOverlay.classList.contains('hidden') && activeMarkerId === marker.id) openModal(marker.id);
-        const why = upErr ? 'Photo upload failed - ' + errText(upErr) : 'Database update failed - ' + errText(updErr);
-        console.error('After photo save failed:', why);
-        alert('The after photo was not saved.\n\nReason: ' + why + '\n\nPlease try again.');
-      }
       return;
     }
 
-    // 'new' or 'retake-before'
+    // normal mode: save the photo on the PHONE first, then upload in the background
+    const blob = dataUrlToBlob(dataUrl);
+    const wasNewDot = marker.temp && !marker.photo;
     const previousPhoto = marker.photo;
-    marker.photo = dataUrl;
-    if (!modalOverlay.classList.contains('hidden') && activeMarkerId === marker.id) {
-      modalImgBefore.src = dataUrl;
+    const previousAfter = marker.afterPhoto;
+    try {
+      if (mode === 'add-after') {
+        marker.afterPhoto = dataUrl;
+        const path = newPhotoPath(currentDrawingId, marker.number, 'after');
+        if (marker.temp) {
+          const ok = await qPatch(marker.id, { afterBlob: blob, afterPath: path, afterUrl: null, afterUrlPath: null });
+          if (!ok) throw new Error('This photo spot was just saved - please try again.');
+        } else {
+          await qPut({
+            qid: `u-${marker.id}-after`, kind: 'update', slot: 'after', markerId: marker.id,
+            projectCode, drawingId: currentDrawingId, blob, path, createdAt: Date.now(), attempts: 0
+          });
+        }
+        showAfterInModal();
+      } else {
+        marker.photo = dataUrl;
+        const path = newPhotoPath(currentDrawingId, marker.number, 'before');
+        if (marker.temp) {
+          const existing = await qGet(marker.id);
+          if (existing) {
+            await qPatch(marker.id, { blob, path, photoUrl: null, photoUrlPath: null });
+          } else {
+            await qPut({
+              qid: marker.id, kind: 'new', projectCode, drawingId: currentDrawingId,
+              number: marker.number, xPct: marker.xPct, yPct: marker.yPct, note: marker.note || '',
+              blob, path, createdAt: Date.now(), attempts: 0
+            });
+          }
+        } else {
+          await qPut({
+            qid: `u-${marker.id}-before`, kind: 'update', slot: 'before', markerId: marker.id,
+            projectCode, drawingId: currentDrawingId, blob, path, createdAt: Date.now(), attempts: 0
+          });
+        }
+        if (!modalOverlay.classList.contains('hidden') && activeMarkerId === marker.id) modalImgBefore.src = dataUrl;
+      }
+    } catch (err) {
+      // could not even keep it on the phone (storage full?) - undo what is on screen
+      if (wasNewDot) {
+        markers = markers.filter((x) => x.id !== marker.id);
+      } else {
+        marker.photo = previousPhoto;
+        marker.afterPhoto = previousAfter;
+      }
+      renderMarkers();
+      renderList();
+      alert('Could not keep this photo on the phone: ' + errText(err) + '\n\nPlease try again.');
+      return;
     }
+    await refreshQueueState();
     renderMarkers();
     renderList();
-    if (localMode) { marker.temp = false; return; }
-
-    const blob = dataUrlToBlob(dataUrl);
-    const path = `${projectCode}/${currentDrawingId}/m${marker.number}-${Date.now()}.jpg`;
-    const { error: upErr } = await sb.storage.from(BUCKET).upload(path, blob, { contentType: 'image/jpeg' });
-    if (upErr) {
-      failMarkerSave(marker, previousPhoto, 'Photo upload failed - ' + errText(upErr));
-      return;
-    }
-    const { data: urlData } = sb.storage.from(BUCKET).getPublicUrl(path);
-
-    if (marker.temp) {
-      const { data: insData, error: insErr } = await sb
-        .from('markup_markers')
-        .insert({ drawing_id: currentDrawingId, marker_number: marker.number, x_pct: marker.xPct, y_pct: marker.yPct, photo_url: urlData.publicUrl, note: marker.note || '' })
-        .select()
-        .single();
-      if (insErr) {
-        failMarkerSave(marker, previousPhoto, 'Database save failed - ' + errText(insErr));
-        return;
-      }
-      marker.id = insData.id;
-      marker.temp = false;
-    } else {
-      const { error: updErr } = await sb.from('markup_markers').update({ photo_url: urlData.publicUrl }).eq('id', marker.id);
-      if (updErr) {
-        failMarkerSave(marker, previousPhoto, 'Database update failed - ' + errText(updErr));
-        return;
-      }
-    }
+    syncQueue();
   });
-}
-
-// a before-photo save failed: a brand-new marker never made it to the
-// server, so remove that dot entirely (a "ghost" photo that looks saved but
-// isn't is worse than no dot at all); an existing marker just keeps its old
-// photo instead of the new, unsaved one
-function failMarkerSave(marker, previousPhoto, reason) {
-  if (marker.temp) {
-    markers = markers.filter(x => x.id !== marker.id);
-  } else {
-    marker.photo = previousPhoto;
-  }
-  renderMarkers();
-  renderList();
-  console.error('Marker save failed:', reason);
-  alert('That photo was not saved.\n\nReason: ' + (reason || 'unknown') + '\n\nPlease tap the spot again to retry. If it keeps failing, send this reason to your app helper.');
 }
 
 // turn a Supabase / network error into one readable line
@@ -1412,6 +1854,7 @@ function openModal(id) {
     retakeAfterGalleryBtn.classList.add('hidden');
   }
   modalNote.value = m.note || '';
+  modalWaitingEl.classList.toggle('hidden', !waitingIds.has(m.id));
   modalOverlay.classList.remove('hidden');
 }
 
@@ -1424,7 +1867,9 @@ modalNote.addEventListener('change', async () => {
   const m = findMarker(activeMarkerId);
   if (!m) return;
   m.note = modalNote.value;
-  if (!localMode && !m.temp) {
+  if (!localMode && m.temp) {
+    persistPendingMeta(m);
+  } else if (!localMode && !m.temp) {
     const { error } = await sb.from('markup_markers').update({ note: m.note }).eq('id', m.id);
     if (error) console.error(error);
   }
@@ -1472,6 +1917,10 @@ async function deleteMarker(id) {
   markers = markers.filter(x => x.id !== id);
   renderMarkers();
   renderList();
+  if (!localMode) {
+    try { await qDel(id); await qDel(`u-${id}-before`); await qDel(`u-${id}-after`); } catch (e) { console.error(e); }
+    refreshQueueState();
+  }
   if (m && !localMode && !m.temp) {
     const { error } = await sb.from('markup_markers').delete().eq('id', m.id);
     if (error) alert('Could not delete on server: ' + error.message);
@@ -1747,6 +2196,7 @@ async function shareOrDownloadFile(blob, filename, mimeType, shareTitle) {
 // ---- Report 1: drawing with plain numbered dots, then Before/After tables per marker ----
 async function downloadStandardReport(drawingId, drawingName, triggerBtn) {
   if (!drawingId) return;
+  if (!(await confirmNoWaiting(drawingId))) return;
   const labelWord = await askReportLabel();
   if (!labelWord) return; // cancelled
   const btn = triggerBtn || reportBtn;
@@ -1924,6 +2374,7 @@ function glueConnectorsInSlideXml(xml, connections) {
 
 async function downloadPhotoPlanReport(drawingId, drawingName, triggerBtn) {
   if (!drawingId) return;
+  if (!(await confirmNoWaiting(drawingId))) return;
   const btn = triggerBtn || photoPlanBtn;
   const originalLabel = btn.textContent;
 
