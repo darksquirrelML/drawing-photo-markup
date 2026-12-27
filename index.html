@@ -273,6 +273,15 @@
   #syncPill.busy { background: #2563eb; }
   #syncPill.done { background: #16a34a; }
 
+  .saved-tag { font-size: 11px; font-weight: 700; color: #047857; background: #d1fae5; padding: 2px 8px; border-radius: 999px; white-space: nowrap; margin-left: 6px; }
+  #offlineBtns { display: flex; gap: 8px; margin-top: 14px; }
+  #offlineBtns button { flex: 1; padding: 12px 8px; border: none; border-radius: 10px; font-weight: 700; font-size: 13px; }
+  #saveOfflineBtn { background: #d1fae5; color: #047857; }
+  #clearOfflineBtn { background: #e5e7eb; color: #4b5563; }
+  #offlineBtns button:disabled { opacity: 0.6; }
+  #offlineNote { font-size: 12px; color: #6b7280; text-align: center; margin-top: 6px; min-height: 14px; }
+  #offlineTag { font-size: 12px; font-weight: 600; color: #c2410c; }
+
   .hidden { display: none !important; }
 </style>
 </head>
@@ -308,7 +317,7 @@
 </div>
 
 <div id="listPanel">
-  <h3>Photos on this drawing</h3>
+  <h3>Photos on this drawing <span id="offlineTag" class="hidden">(saved copy - no signal)</span></h3>
   <div id="markerList"></div>
 </div>
 </div>
@@ -342,6 +351,11 @@
     <div id="drawingList"></div>
     <input type="file" id="addDrawingFileInput" accept="application/pdf" class="hidden">
     <button id="addDrawingBtn">+ Add Floor / Drawing</button>
+    <div id="offlineBtns">
+      <button id="saveOfflineBtn">Save for offline</button>
+      <button id="clearOfflineBtn">Clear phone copies</button>
+    </div>
+    <div id="offlineNote"></div>
     <button id="deleteProjectBtn">Delete Project (Admin)</button>
   </div>
 </div>
@@ -404,7 +418,18 @@ const ADMIN_PASSWORD = 'admin1234'; // required to delete a whole project
 const ACCESS_PASSWORD = '6123'; // required once per device before using the app at all
 // ================================================================
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+const PDF_WORKER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+if (window.pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc = PDF_WORKER_URL;
+// load the PDF engine's helper from the phone's saved copy, so drawings open with no signal too
+const pdfWorkerReady = (async () => {
+  try {
+    if (!window.pdfjsLib) return;
+    const r = await fetch(PDF_WORKER_URL);
+    if (!r.ok) return;
+    const text = await r.text();
+    pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(new Blob([text], { type: 'text/javascript' }));
+  } catch (e) { /* keep the normal web address */ }
+})();
 
 let sb = null;
 let projectCode = null;
@@ -476,13 +501,19 @@ function qOpen() {
     if (qDb) return resolve(qDb);
     if (qUseMem || !window.indexedDB) { qUseMem = true; return resolve(null); }
     let req;
-    try { req = indexedDB.open('markup-photo-queue', 1); } catch (e) { qUseMem = true; return resolve(null); }
+    try { req = indexedDB.open('markup-photo-queue', 2); } catch (e) { qUseMem = true; return resolve(null); }
     req.onupgradeneeded = () => {
       if (!req.result.objectStoreNames.contains('items')) req.result.createObjectStore('items', { keyPath: 'qid' });
+      if (!req.result.objectStoreNames.contains('cache')) req.result.createObjectStore('cache', { keyPath: 'key' });
     };
-    req.onsuccess = () => { qDb = req.result; resolve(qDb); };
+    req.onsuccess = () => {
+      qDb = req.result;
+      qDb.onversionchange = () => { try { qDb.close(); } catch (e) {} qDb = null; };
+      resolve(qDb);
+    };
     req.onerror = () => { qUseMem = true; resolve(null); };
-    req.onblocked = () => { qUseMem = true; resolve(null); };
+    // an older copy of the app open in another tab can hold things up - give it a few seconds
+    req.onblocked = () => { setTimeout(() => { if (!qDb) { qUseMem = true; resolve(null); } }, 4000); };
   });
 }
 
@@ -743,12 +774,28 @@ async function syncNew(qid) {
   if (!finished) return { s: 'again' };
   convertMarkerInMemory(qid, fresh.insertedId);
   await qDel(qid);
+  cacheUpsertMarker(fresh.drawingId, {
+    id: fresh.insertedId, drawing_id: fresh.drawingId, marker_number: fresh.number,
+    x_pct: fresh.xPct, y_pct: fresh.yPct, photo_url: fresh.photoUrl,
+    after_photo_url: fresh.afterBlob ? fresh.afterUrl : null, note: fresh.note || ''
+  });
   return { s: 'done' };
 }
 
 async function syncUpdate(qid) {
   let it = await qGet(qid);
   if (!it) return { s: 'gone' };
+  if (it.slot === 'note') {
+    const rn = await dbCall(sb.from('markup_markers').update({ note: it.note }).eq('id', it.markerId).select('id'));
+    if (rn.error) throw new Error('Database update failed - ' + errText(rn.error));
+    if (!rn.data || !rn.data.length) return { s: 'drop' };
+    const freshN = await qGet(qid);
+    if (!freshN) return { s: 'gone' };
+    if (freshN.note !== it.note) return { s: 'again' };
+    await qDel(qid);
+    cachePatchMarker(it.drawingId, it.markerId, { note: it.note });
+    return { s: 'done' };
+  }
   if (it.urlPath !== it.path) {
     const usedPath = it.path;
     const url = await uploadToBucket(usedPath, it.blob);
@@ -765,6 +812,7 @@ async function syncUpdate(qid) {
   if (!fresh) return { s: 'gone' };
   if (fresh.path !== used) return { s: 'again' };
   await qDel(qid);
+  cachePatchMarker(it.drawingId, it.markerId, { [col]: it.url });
   return { s: 'done' };
 }
 
@@ -774,6 +822,7 @@ async function syncQueue() {
   const hadWork = queueCount > 0;
   updateSyncPill();
   let again = false;
+  let anyDone = false;
   let dropped = 0;
   try {
     const items = await qAll();
@@ -790,6 +839,7 @@ async function syncQueue() {
         continue;
       }
       if (result.s === 'again') again = true;
+      if (result.s === 'done') anyDone = true;
       if (result.s === 'drop') {
         dropped++;
         if (it.kind === 'new') markers = markers.filter((x) => x.id !== it.qid);
@@ -801,6 +851,7 @@ async function syncQueue() {
   } finally {
     syncRunning = false;
   }
+  if (anyDone && currentDrawingId && !localMode) { try { await loadMarkers(); } catch (e) { console.error(e); } }
   await refreshQueueState(hadWork);
   redrawIfViewing();
   if (dropped) alert(dropped + ' waiting photo(s) could not be saved because their drawing or photo spot no longer exists, so they were removed.');
@@ -832,9 +883,165 @@ syncPill.addEventListener('click', async () => {
   }
 });
 
-window.addEventListener('online', () => syncQueue());
+window.addEventListener('online', () => { syncQueue(); if (currentDrawingId && !localMode && sb) loadMarkers(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && queueCount > 0) syncQueue(); });
 setInterval(() => { if (queueCount > 0 && !syncRunning) syncQueue(); }, 20000);
+
+// ====== drawings + photo lists kept on the phone (so the app works with no signal) ======
+let savedPdfIds = new Set();
+let markersLoaded = false;      // false = the photo list of this drawing has not been loaded yet
+let markersFromCache = false;   // true = showing the copy saved on the phone
+const cMem = new Map();         // fallback if IndexedDB is not allowed
+
+function cRun(mode, makeReq) {
+  return qOpen().then((db) => new Promise((resolve, reject) => {
+    const tx = db.transaction('cache', mode);
+    const req = makeReq(tx.objectStore('cache'));
+    tx.oncomplete = () => resolve(req ? req.result : undefined);
+    tx.onerror = () => reject(tx.error || new Error('Phone storage error'));
+    tx.onabort = () => reject(tx.error || new Error('Phone storage error'));
+  }));
+}
+async function cPut(key, value) {
+  await qOpen();
+  if (qUseMem) { cMem.set(key, value); return; }
+  await cRun('readwrite', (s) => s.put({ key, value, savedAt: Date.now() }));
+}
+async function cGet(key) {
+  await qOpen();
+  if (qUseMem) return cMem.has(key) ? cMem.get(key) : null;
+  const rec = await cRun('readonly', (s) => s.get(key));
+  return rec ? rec.value : null;
+}
+async function cDel(key) {
+  await qOpen();
+  if (qUseMem) { cMem.delete(key); return; }
+  await cRun('readwrite', (s) => s.delete(key));
+}
+async function cKeys(prefix) {
+  await qOpen();
+  let keys;
+  if (qUseMem) keys = [...cMem.keys()];
+  else keys = (await cRun('readonly', (s) => s.getAllKeys())) || [];
+  return keys.filter((k) => String(k).startsWith(prefix));
+}
+async function cClearAll() {
+  await qOpen();
+  if (qUseMem) { cMem.clear(); return; }
+  await cRun('readwrite', (s) => s.clear());
+}
+
+// keep the saved copy of a drawing's photo list up to date after changes
+async function cacheMarkerRows(drawingId, fn) {
+  try {
+    const rows = await cGet('markers:' + drawingId);
+    if (!rows) return; // no saved copy of this drawing - nothing to keep in step
+    await cPut('markers:' + drawingId, fn(rows));
+  } catch (e) { console.error(e); }
+}
+function cacheUpsertMarker(drawingId, row) {
+  return cacheMarkerRows(drawingId, (rows) => {
+    const out = rows.slice();
+    const i = out.findIndex((r) => r.id === row.id);
+    if (i >= 0) out[i] = Object.assign({}, out[i], row); else out.push(row);
+    return out;
+  });
+}
+function cachePatchMarker(drawingId, id, patch) {
+  return cacheMarkerRows(drawingId, (rows) => rows.map((r) => (r.id === id ? Object.assign({}, r, patch) : r)));
+}
+function cacheRemoveMarker(drawingId, id) {
+  return cacheMarkerRows(drawingId, (rows) => rows.filter((r) => r.id !== id));
+}
+
+async function fetchBlob(url, ms) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctrl.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.blob();
+  } finally { clearTimeout(t); }
+}
+
+async function refreshSavedPdfIds() {
+  try { savedPdfIds = new Set((await cKeys('pdf:')).map((k) => String(k).slice(4))); } catch (e) { savedPdfIds = new Set(); }
+}
+
+// ---- the two project buttons ----
+const saveOfflineBtn = document.getElementById('saveOfflineBtn');
+const clearOfflineBtn = document.getElementById('clearOfflineBtn');
+const offlineNoteEl = document.getElementById('offlineNote');
+const offlineTagEl = document.getElementById('offlineTag');
+
+async function saveProjectOffline() {
+  if (!projectCode || localMode) return;
+  const label = saveOfflineBtn.textContent;
+  saveOfflineBtn.disabled = true;
+  let photosSaved = 0, failed = 0;
+  try {
+    const ping = await dbCall(sb.from('markup_projects').select('code').eq('code', projectCode).limit(1));
+    if (ping.error) { alert('No signal right now. Connect to the internet and tap "Save for offline" again.'); return; }
+    await loadDrawings(); // fresh list of drawings (also saved on the phone)
+    const list = drawings.slice();
+    for (let i = 0; i < list.length; i++) {
+      const d = list[i];
+      saveOfflineBtn.textContent = 'Saving ' + (i + 1) + ' of ' + list.length + '...';
+      try {
+        if (!(await cGet('pdf:' + d.id))) await cPut('pdf:' + d.id, await fetchBlob(d.pdf_url, 90000));
+        savedPdfIds.add(String(d.id));
+        const res = await dbCall(sb.from('markup_markers').select('*').eq('drawing_id', d.id).order('marker_number', { ascending: true }));
+        if (res.error) throw new Error(res.error.message);
+        await cPut('markers:' + d.id, res.data);
+        const urls = [];
+        res.data.forEach((r) => { if (r.photo_url) urls.push(r.photo_url); if (r.after_photo_url) urls.push(r.after_photo_url); });
+        // fetch the photos 3 at a time (the offline helper keeps each one it sees)
+        let next = 0;
+        const worker = async () => {
+          while (next < urls.length) {
+            const u = urls[next++];
+            try { await fetchBlob(u, 60000); photosSaved++; } catch (e) { failed++; }
+          }
+        };
+        await Promise.all([worker(), worker(), worker()]);
+      } catch (e) { failed++; console.error(e); }
+    }
+    renderDrawingList();
+    const helperOn = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+    offlineNoteEl.textContent = 'Last saved on this phone: ' + new Date().toLocaleString();
+    alert(
+      (failed
+        ? 'Most of the project is saved, but ' + failed + ' item(s) could not be saved. Please tap "Save for offline" again when the signal is better.'
+        : 'Saved on this phone: ' + list.length + ' drawing(s) and ' + photosSaved + ' photo(s). You can now work with no signal.') +
+      (helperOn ? '' : '\n\nThe offline start-up is still being prepared. Please tap "Save for offline" once more in a minute.')
+    );
+  } finally {
+    saveOfflineBtn.textContent = label;
+    saveOfflineBtn.disabled = false;
+  }
+}
+
+async function clearPhoneCopies() {
+  let waiting = queueCount;
+  const sure = confirm(
+    'Remove all saved drawings and photos from this phone?\n\nEverything stays safe in the cloud, and you can save it again with signal.' +
+    (waiting ? '\n\n' + waiting + ' photo(s) still waiting to upload are NOT removed.' : '')
+  );
+  if (!sure) return;
+  try { await cClearAll(); } catch (e) { console.error(e); }
+  try { if (window.caches) await caches.delete('markup-photos-v1'); } catch (e) {}
+  savedPdfIds = new Set();
+  offlineNoteEl.textContent = '';
+  // keep the project opening with no signal: save the current project info again
+  if (projectCode) {
+    try { await cPut('project:' + projectCode, { title: projectTitle, subject: projectSubject, preparedBy: projectPreparedBy }); } catch (e) {}
+    await loadDrawings();
+  }
+  alert('Done. The saved drawings and photos were removed from this phone.');
+}
+
+saveOfflineBtn.addEventListener('click', saveProjectOffline);
+clearOfflineBtn.addEventListener('click', clearPhoneCopies);
 
 // ---- elements ----
 const configBanner = document.getElementById('configBanner');
@@ -922,11 +1129,22 @@ if (!isConfigured()) {
   newProjectBtn.disabled = true;
   joinBtn.disabled = true;
   startScreen.innerHTML = '<h2>Drawing Photo Markup</h2><p style="text-align:center;color:#b91c1c;">A password is required to use this app. Reload the page and enter the correct password to continue.</p>';
+} else if (!window.supabase) {
+  newProjectBtn.disabled = true;
+  joinBtn.disabled = true;
+  startScreen.innerHTML = '<h2>Drawing Photo Markup</h2><p style="text-align:center;color:#b91c1c;">The app could not start because there is no signal and it has not been opened with internet on this phone yet. Please open it once with internet.</p>';
 } else {
   sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
   refreshQueueState().then(() => { if (queueCount > 0) syncQueue(); });
   const last = localStorage.getItem('markup_last_code');
   if (last) joinProject(last);
+}
+
+// offline helper (sw.js) - lets the app start and work with no signal
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    try { navigator.serviceWorker.register('sw.js').catch((e) => console.warn('Offline helper not available:', e)); } catch (e) {}
+  });
 }
 
 // ---- start screen actions ----
@@ -1004,11 +1222,32 @@ async function uploadDrawing(code, file, drawingName) {
 
 async function joinProject(code) {
   code = code.trim().toUpperCase();
-  const { data, error } = await sb.from('markup_projects').select('*').eq('code', code).single();
-  if (error || !data) { alert('Project not found. Check the code.'); return; }
+  let data = null;
+  let savedCopy = false;
+  try {
+    const res = await withTimeout(sb.from('markup_projects').select('*').eq('code', code).single(), 10000);
+    if (res.error) {
+      if (isNetworkText(res.error.message)) throw new Error(res.error.message);
+      alert('Project not found. Check the code.');
+      return;
+    }
+    data = res.data;
+    if (!data) { alert('Project not found. Check the code.'); return; }
+  } catch (e) {
+    // no signal (or too weak) - use the copy saved on this phone, if there is one
+    const p = await cGet('project:' + code).catch(() => null);
+    const dr = await cGet('drawings:' + code).catch(() => null);
+    if (!p && !dr) {
+      alert('No signal, and this project is not saved on this phone yet. Please open it once with internet first.');
+      return;
+    }
+    data = p ? { project_title: p.title, subject: p.subject, prepared_by: p.preparedBy } : {};
+    savedCopy = true;
+  }
   projectTitle = data.project_title || '';
   projectSubject = data.subject || '';
   projectPreparedBy = data.prepared_by || '';
+  if (!savedCopy) cPut('project:' + code, { title: projectTitle, subject: projectSubject, preparedBy: projectPreparedBy }).catch(() => {});
   localStorage.setItem('markup_last_code', code);
   await openDrawingListScreen(code);
 }
@@ -1025,9 +1264,19 @@ async function openDrawingListScreen(code) {
 }
 
 async function loadDrawings() {
-  const { data, error } = await sb.from('markup_drawings').select('*').eq('code', projectCode).order('created_at', { ascending: true });
-  if (error) { console.error(error); return; }
+  let data = null;
+  try {
+    const res = await withTimeout(sb.from('markup_drawings').select('*').eq('code', projectCode).order('created_at', { ascending: true }), 12000);
+    if (res.error) throw new Error(res.error.message);
+    data = res.data;
+    cPut('drawings:' + projectCode, data).catch(() => {});
+  } catch (e) {
+    console.error(e);
+    data = await cGet('drawings:' + projectCode).catch(() => null);
+    if (!data) return;
+  }
   drawings = data;
+  await refreshSavedPdfIds();
   renderDrawingList();
 }
 
@@ -1041,7 +1290,7 @@ function renderDrawingList() {
     const row = document.createElement('div');
     row.className = 'drawing-row';
     row.innerHTML = `
-      <div class="drawing-name">${escapeHtml(d.drawing_name)}</div>
+      <div class="drawing-name">${escapeHtml(d.drawing_name)}${savedPdfIds.has(String(d.id)) ? '<span class="saved-tag">&#10003; on phone</span>' : ''}</div>
       <a class="drawing-pdf-link" href="${d.pdf_url}" download="${escapeHtml(d.pdf_name || d.drawing_name + '.pdf')}" target="_blank" rel="noopener">PDF</a>
       <button class="drawing-rename">Rename</button>
       <button class="drawing-report">Report</button>
@@ -1089,6 +1338,7 @@ async function deleteSingleDrawing(drawingId, drawingName) {
   if (mErr) { alert('Could not delete this drawing\'s markers: ' + mErr.message); return; }
   const { error: dErr } = await sb.from('markup_drawings').delete().eq('id', drawingId);
   if (dErr) { alert('Could not delete drawing: ' + dErr.message); return; }
+  try { await cDel('pdf:' + drawingId); await cDel('markers:' + drawingId); } catch (e) {}
 
   await loadDrawings();
 }
@@ -1280,8 +1530,22 @@ async function openDrawing(drawingId) {
   codeDisplayEl.textContent = projectCode;
   copyCodeBtn.classList.remove('hidden');
 
-  const resp = await fetch(d.pdf_url);
-  const arrayBuffer = await resp.arrayBuffer();
+  markersLoaded = false;
+  markersFromCache = false;
+  // use the drawing saved on this phone; if there is none, download it (and keep a copy)
+  let pdfBlob = await cGet('pdf:' + d.id).catch(() => null);
+  if (!pdfBlob) {
+    try {
+      pdfBlob = await fetchBlob(d.pdf_url, 90000);
+      cPut('pdf:' + d.id, pdfBlob).then(() => { savedPdfIds.add(String(d.id)); }).catch(() => {});
+    } catch (e) {
+      currentDrawingId = null;
+      alert('This drawing is not saved on the phone yet and there is no signal. Open it once with signal (or tap "Save for offline" on the project screen).');
+      return;
+    }
+  }
+  const arrayBuffer = await pdfBlob.arrayBuffer();
+  await pdfWorkerReady;
   const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
   pdfDoc = await loadingTask.promise;
   currentPage = await pdfDoc.getPage(1);
@@ -1297,6 +1561,7 @@ async function openDrawing(drawingId) {
 function backToDrawingList() {
   if (channel) { sb.removeChannel(channel); channel = null; }
   currentDrawingId = null;
+  markersLoaded = false;
   markers = [];
   viewerScreen.classList.add('hidden');
   drawingListScreen.classList.remove('hidden');
@@ -1385,6 +1650,11 @@ async function renderPage() {
 canvasWrap.addEventListener('click', (e) => {
   if (e.target.closest('.marker')) return;
   if (!currentDrawingId) return;
+  if (!localMode && !markersLoaded) {
+    alert('The photo list of this drawing could not be loaded (weak signal), so adding a photo is paused to avoid wrong numbers. Please wait a moment and try again.');
+    loadMarkers();
+    return;
+  }
   const rect = canvasWrap.getBoundingClientRect();
   const xPct = (e.clientX - rect.left) / rect.width;
   const yPct = (e.clientY - rect.top) / rect.height;
@@ -1438,6 +1708,8 @@ async function renumberMarker(markerId, currentNumber) {
     renderMarkers();
     renderList();
     alert('Could not save the new number: ' + error.message);
+  } else {
+    cachePatchMarker(currentDrawingId, markerId, { marker_number: newNumber });
   }
 }
 
@@ -1475,9 +1747,33 @@ sourceOverlay.addEventListener('click', (e) => {
 
 // ---- markers: load / realtime ----
 async function loadMarkers() {
-  const { data, error } = await sb.from('markup_markers').select('*').eq('drawing_id', currentDrawingId).order('marker_number', { ascending: true });
-  if (error) { console.error(error); return; }
-  const serverMarkers = data.map(row => ({
+  const drawingAtStart = currentDrawingId;
+  let rows = null;
+  let fromCache = false;
+  try {
+    const res = await withTimeout(sb.from('markup_markers').select('*').eq('drawing_id', drawingAtStart).order('marker_number', { ascending: true }), 12000);
+    if (res.error) throw new Error(res.error.message);
+    rows = res.data;
+    cPut('markers:' + drawingAtStart, rows).catch(() => {});
+  } catch (e) {
+    console.error(e);
+    rows = await cGet('markers:' + drawingAtStart).catch(() => null);
+    fromCache = true;
+  }
+  if (drawingAtStart !== currentDrawingId) return; // moved to another drawing meanwhile
+  if (!rows) {
+    // nothing loaded and nothing saved: do NOT pretend the drawing is empty (numbers would restart at 1)
+    markersLoaded = false;
+    offlineTagEl.textContent = '(photo list not loaded)';
+    offlineTagEl.classList.remove('hidden');
+    return;
+  }
+  markersLoaded = true;
+  markersFromCache = fromCache;
+  offlineTagEl.textContent = '(saved copy - no signal)';
+  offlineTagEl.classList.toggle('hidden', !fromCache);
+
+  const serverMarkers = rows.map(row => ({
     id: row.id, temp: false, number: row.marker_number,
     xPct: Number(row.x_pct), yPct: Number(row.y_pct),
     photo: row.photo_url, afterPhoto: row.after_photo_url || null, note: row.note || ''
@@ -1489,10 +1785,11 @@ async function loadMarkers() {
   try { items = (await qAll()).filter(it => it.drawingId === currentDrawingId); } catch (e) { console.error(e); }
   const byQid = new Map(items.map(it => [it.qid, it]));
 
-  // a retaken / after photo that is still waiting replaces the cloud photo on screen
+  // a retaken / after photo or note that is still waiting replaces the cloud one on screen
   items.filter(it => it.kind === 'update').forEach((it) => {
     const sm = serverMarkers.find(m => m.id === it.markerId);
     if (!sm) return;
+    if (it.slot === 'note') { sm.note = it.note || ''; return; }
     const url = blobUrl(it.path, it.blob);
     if (it.slot === 'after') sm.afterPhoto = url; else sm.photo = url;
   });
@@ -1606,6 +1903,8 @@ function attachMarkerInteraction(div, m) {
           m.xPct = originXPct;
           m.yPct = originYPct;
           renderMarkers();
+        } else {
+          cachePatchMarker(currentDrawingId, m.id, { x_pct: m.xPct, y_pct: m.yPct });
         }
       }
     } else {
@@ -1870,8 +2169,18 @@ modalNote.addEventListener('change', async () => {
   if (!localMode && m.temp) {
     persistPendingMeta(m);
   } else if (!localMode && !m.temp) {
-    const { error } = await sb.from('markup_markers').update({ note: m.note }).eq('id', m.id);
-    if (error) console.error(error);
+    const res = await dbCall(sb.from('markup_markers').update({ note: m.note }).eq('id', m.id));
+    if (res.error) {
+      console.error(res.error);
+      await qPut({ qid: `u-${m.id}-note`, kind: 'update', slot: 'note', markerId: m.id, projectCode, drawingId: currentDrawingId, note: m.note, createdAt: Date.now(), attempts: 0 });
+      await refreshQueueState();
+      renderMarkers();
+      renderList();
+      syncQueue();
+    } else {
+      qDel(`u-${m.id}-note`).then(() => refreshQueueState()).catch(() => {});
+      cachePatchMarker(currentDrawingId, m.id, { note: m.note });
+    }
   }
 });
 
@@ -1928,6 +2237,7 @@ async function deleteMarker(id) {
   if (m && !localMode && !m.temp) {
     const { error } = await sb.from('markup_markers').delete().eq('id', m.id);
     if (error) alert('Could not delete on server: ' + error.message);
+    else cacheRemoveMarker(currentDrawingId, m.id);
   }
   return true;
 }
@@ -1944,6 +2254,7 @@ modalOverlay.addEventListener('click', (e) => {
 // render a drawing's PDF (page 1) into an offscreen canvas, for building
 // the overview image and per-marker location crops used in the report
 async function renderPdfToCanvas(pdfUrl, targetWidth) {
+  await pdfWorkerReady;
   const resp = await fetch(pdfUrl);
   const arrayBuffer = await resp.arrayBuffer();
   const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
