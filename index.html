@@ -1907,13 +1907,17 @@ retakeAfterGalleryBtn.addEventListener('click', () => {
   galleryPickInput.click();
 });
 
-deleteBtn.addEventListener('click', () => {
-  deleteMarker(activeMarkerId);
-  closeModal();
+deleteBtn.addEventListener('click', async () => {
+  const deleted = await deleteMarker(activeMarkerId);
+  if (deleted) closeModal();
 });
 
 async function deleteMarker(id) {
   const m = findMarker(id);
+  if (!m) return false;
+  // always ask first - a wrong tap on the small X must not wipe a photo
+  const sure = confirm(`Delete photo ${m.number}?\n\nThe photo(s) and note will be removed. This cannot be undone.`);
+  if (!sure) return false;
   markers = markers.filter(x => x.id !== id);
   renderMarkers();
   renderList();
@@ -1925,6 +1929,7 @@ async function deleteMarker(id) {
     const { error } = await sb.from('markup_markers').delete().eq('id', m.id);
     if (error) alert('Could not delete on server: ' + error.message);
   }
+  return true;
 }
 
 modalOverlay.addEventListener('click', (e) => {
