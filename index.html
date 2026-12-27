@@ -1222,10 +1222,24 @@ async function uploadDrawing(code, file, drawingName) {
 
 async function joinProject(code) {
   code = code.trim().toUpperCase();
+
+  // 1) a copy saved on this phone: open it at once, check the internet quietly afterwards
+  const saved = await cGet('project:' + code).catch(() => null);
+  const savedList = await cGet('drawings:' + code).catch(() => null);
+  if (saved || savedList) {
+    projectTitle = saved ? (saved.title || '') : '';
+    projectSubject = saved ? (saved.subject || '') : '';
+    projectPreparedBy = saved ? (saved.preparedBy || '') : '';
+    localStorage.setItem('markup_last_code', code);
+    refreshProjectInfo(code); // quiet, not waited for
+    await openDrawingListScreen(code);
+    return;
+  }
+
+  // 2) nothing saved on this phone yet: ask the internet (first time only)
   let data = null;
-  let savedCopy = false;
   try {
-    const res = await withTimeout(sb.from('markup_projects').select('*').eq('code', code).single(), 10000);
+    const res = await withTimeout(sb.from('markup_projects').select('*').eq('code', code).single(), 15000);
     if (res.error) {
       if (isNetworkText(res.error.message)) throw new Error(res.error.message);
       alert('Project not found. Check the code.');
@@ -1234,22 +1248,38 @@ async function joinProject(code) {
     data = res.data;
     if (!data) { alert('Project not found. Check the code.'); return; }
   } catch (e) {
-    // no signal (or too weak) - use the copy saved on this phone, if there is one
-    const p = await cGet('project:' + code).catch(() => null);
-    const dr = await cGet('drawings:' + code).catch(() => null);
-    if (!p && !dr) {
-      alert('No signal, and this project is not saved on this phone yet. Please open it once with internet first.');
-      return;
-    }
-    data = p ? { project_title: p.title, subject: p.subject, prepared_by: p.preparedBy } : {};
-    savedCopy = true;
+    alert('No signal, and this project is not saved on this phone yet. Please open it once with internet first.');
+    return;
   }
   projectTitle = data.project_title || '';
   projectSubject = data.subject || '';
   projectPreparedBy = data.prepared_by || '';
-  if (!savedCopy) cPut('project:' + code, { title: projectTitle, subject: projectSubject, preparedBy: projectPreparedBy }).catch(() => {});
+  cPut('project:' + code, { title: projectTitle, subject: projectSubject, preparedBy: projectPreparedBy }).catch(() => {});
   localStorage.setItem('markup_last_code', code);
   await openDrawingListScreen(code);
+}
+
+// quiet check with the internet after opening from the saved copy
+async function refreshProjectInfo(code) {
+  try {
+    const res = await withTimeout(sb.from('markup_projects').select('*').eq('code', code).single(), 20000);
+    if (res.error) {
+      if (res.error.code === 'PGRST116') {
+        // the project really no longer exists in the cloud
+        await cDel('project:' + code); await cDel('drawings:' + code);
+        if (projectCode === code) { alert('This project no longer exists in the cloud.'); backToStart(); }
+      }
+      return;
+    }
+    const d = res.data;
+    if (!d) return;
+    cPut('project:' + code, { title: d.project_title || '', subject: d.subject || '', preparedBy: d.prepared_by || '' }).catch(() => {});
+    if (projectCode === code) {
+      projectTitle = d.project_title || '';
+      projectSubject = d.subject || '';
+      projectPreparedBy = d.prepared_by || '';
+    }
+  } catch (e) { /* no signal - fine, the saved copy is already in use */ }
 }
 
 async function openDrawingListScreen(code) {
@@ -1260,21 +1290,34 @@ async function openDrawingListScreen(code) {
   viewerScreen.classList.add('hidden');
   drawingListScreen.classList.remove('hidden');
   drawingListCodeDisplay.textContent = code;
-  await loadDrawings();
+  await loadDrawingsFast();
+}
+
+// show the saved list at once, then refresh it quietly from the internet
+async function loadDrawingsFast() {
+  const code = projectCode;
+  const cached = await cGet('drawings:' + code).catch(() => null);
+  if (!cached) return loadDrawings(); // first time: use the internet
+  drawings = cached;
+  await refreshSavedPdfIds();
+  renderDrawingList();
+  loadDrawings().catch(() => {}); // quiet refresh, not waited for
 }
 
 async function loadDrawings() {
+  const codeAtStart = projectCode;
   let data = null;
   try {
     const res = await withTimeout(sb.from('markup_drawings').select('*').eq('code', projectCode).order('created_at', { ascending: true }), 12000);
     if (res.error) throw new Error(res.error.message);
     data = res.data;
-    cPut('drawings:' + projectCode, data).catch(() => {});
+    cPut('drawings:' + codeAtStart, data).catch(() => {});
   } catch (e) {
     console.error(e);
-    data = await cGet('drawings:' + projectCode).catch(() => null);
+    data = await cGet('drawings:' + codeAtStart).catch(() => null);
     if (!data) return;
   }
+  if (codeAtStart !== projectCode) return; // moved to another project meanwhile
   drawings = data;
   await refreshSavedPdfIds();
   renderDrawingList();
@@ -1554,7 +1597,7 @@ async function openDrawing(drawingId) {
   viewerScreen.classList.remove('hidden');
 
   await renderPage();
-  await loadMarkers();
+  await loadMarkers({ fast: true });
   subscribeRealtime();
 }
 
@@ -1565,7 +1608,7 @@ function backToDrawingList() {
   markers = [];
   viewerScreen.classList.add('hidden');
   drawingListScreen.classList.remove('hidden');
-  loadDrawings();
+  loadDrawingsFast();
 }
 
 function backToStart() {
@@ -1746,8 +1789,20 @@ sourceOverlay.addEventListener('click', (e) => {
 });
 
 // ---- markers: load / realtime ----
-async function loadMarkers() {
+async function loadMarkers(opts) {
   const drawingAtStart = currentDrawingId;
+
+  // opening a drawing: show the saved photo list at once, then refresh quietly
+  if (opts && opts.fast) {
+    const cachedRows = await cGet('markers:' + drawingAtStart).catch(() => null);
+    if (cachedRows) {
+      if (drawingAtStart !== currentDrawingId) return;
+      await applyMarkerRows(cachedRows, false);
+      loadMarkers().catch(() => {}); // quiet refresh from the internet, not waited for
+      return;
+    }
+  }
+
   let rows = null;
   let fromCache = false;
   try {
@@ -1768,6 +1823,10 @@ async function loadMarkers() {
     offlineTagEl.classList.remove('hidden');
     return;
   }
+  await applyMarkerRows(rows, fromCache);
+}
+
+async function applyMarkerRows(rows, fromCache) {
   markersLoaded = true;
   markersFromCache = fromCache;
   offlineTagEl.textContent = '(saved copy - no signal)';

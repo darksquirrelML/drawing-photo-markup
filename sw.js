@@ -36,21 +36,23 @@ self.addEventListener('activate', (event) => {
   })());
 });
 
-// the page: try the internet for a few seconds (so updates arrive), otherwise use the phone's copy
-async function networkFirstPage(req) {
-  const cache = await caches.open(SHELL_CACHE);
-  try {
-    const res = await Promise.race([
-      fetch(req),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('slow')), 4000))
-    ]);
-    if (res && res.ok) cache.put(indexUrl(), res.clone());
-    return res;
-  } catch (e) {
-    const hit = (await cache.match(indexUrl())) || (await cache.match(req, { ignoreSearch: true }));
-    if (hit) return hit;
-    throw e;
-  }
+// the page: show the phone's saved copy at once, and fetch a newer one quietly in the background
+// (a newer version is used the next time the app is opened)
+function pageSavedFirst(event) {
+  const req = event.request;
+  event.respondWith((async () => {
+    const cache = await caches.open(SHELL_CACHE);
+    const hit = await cache.match(indexUrl());
+    const update = fetch(req).then((res) => {
+      if (res && res.ok) cache.put(indexUrl(), res.clone());
+      return res;
+    });
+    if (hit) {
+      event.waitUntil(update.catch(() => {}));
+      return hit;
+    }
+    return update; // nothing saved yet (first time) - use the internet
+  })());
 }
 
 async function cacheFirst(req, cacheName) {
@@ -86,7 +88,8 @@ self.addEventListener('fetch', (event) => {
   }
   if (url.origin === self.location.origin) {
     const isPage = req.mode === 'navigate' || url.pathname.endsWith('/') || url.pathname.endsWith('/index.html');
-    event.respondWith(isPage ? networkFirstPage(req) : staleWhileRevalidate(req));
+    if (isPage) { pageSavedFirst(event); return; }
+    event.respondWith(staleWhileRevalidate(req));
     return;
   }
   if (LIB_HOSTS.includes(url.hostname)) {
